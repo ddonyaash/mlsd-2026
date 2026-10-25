@@ -1,0 +1,222 @@
+name: hw3
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+  AIRFLOW__CORE__PARALLELISM: "2"
+  AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: "60"
+  AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+  AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "10"
+  AIRFLOW__WEBSERVER__WORKERS: "1"
+  AIRFLOW__WEBSERVER__SECRET_KEY: hw3-local-secret
+  AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+  SCARF_ANALYTICS: "false"
+  DO_NOT_TRACK: "1"
+  # Локальные учётные данные фиксированы контрактом HW3 (TECHNICAL.md, раздел 2).
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_ACCESS_KEY: local-hw3
+  S3_SECRET_KEY: local-hw3-only
+  AWS_ACCESS_KEY_ID: local-hw3
+  AWS_SECRET_ACCESS_KEY: local-hw3-only
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_EC2_METADATA_DISABLED: "true"
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  SPARK_MASTER_URL: spark://spark-master:7077
+  SPARK_DRIVER_HOST: airflow-scheduler
+  # Один поток численных библиотек: требование воспроизводимости (раздел 4 контракта).
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+
+x-airflow-mounts: &airflow-mounts
+  - ./airflow/dags:/opt/airflow/dags:ro
+  - ./src:/opt/hw3/src:ro
+  - ./config:/opt/hw3/config:ro
+  - ${HW3_INPUT_DIR:-./data}:/input:ro
+  - airflow-logs:/opt/airflow/logs
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d
+    command: server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=128 -volume.max=20
+    environment:
+      AWS_ACCESS_KEY_ID: local-hw3
+      AWS_SECRET_ACCESS_KEY: local-hw3-only
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      # 127.0.0.1, а не localhost: busybox wget берёт первый адрес из резолва,
+      # а S3-порт SeaweedFS слушает только IPv4.
+      test: ["CMD-SHELL", "wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  mlflow:
+    build: ./mlflow
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "2"
+      - --backend-store-uri
+      - sqlite:////mlflow-data/mlflow.db
+      - --artifacts-destination
+      - s3://hw3/mlflow-artifacts
+      - --serve-artifacts
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: local-hw3
+      AWS_SECRET_ACCESS_KEY: local-hw3-only
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - mlflow-data:/mlflow-data
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  airflow-init:
+    build: ./airflow
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        (airflow users create --username hw3 --password local-hw3-only \
+          --firstname Local --lastname Admin --role Admin --email hw3@example.com || true) &&
+        python -m hw3.bootstrap
+
+  airflow-webserver:
+    build: ./airflow
+    command: webserver
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  airflow-scheduler:
+    build: ./airflow
+    command: scheduler
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-worker:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:8974/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  spark-master:
+    build: ./spark
+    command:
+      - spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8080"
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/json/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  spark-worker:
+    build: ./spark
+    command:
+      - spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "2"
+      - --memory
+      - 3g
+      - --work-dir
+      - /opt/spark-work
+      - spark://spark-master:7077
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    volumes:
+      - ${HW3_INPUT_DIR:-./data}:/input:ro
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request as u; d=json.load(u.urlopen('http://spark-master:8080/json/', timeout=3)); raise SystemExit(0 if any(w['state']=='ALIVE' for w in d['workers']) else 1)"
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  postgres-data:
+  airflow-logs:
+  seaweedfs-data:
+  mlflow-data:
