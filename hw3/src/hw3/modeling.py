@@ -248,17 +248,40 @@ def model_id_of(files: list[dict]) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def write_bundle(pipeline, family: str, directory: Path) -> dict:
+def write_bundle(pipeline, family: str, directory: Path, lock_text: str | None = None) -> dict:
     """pipeline.joblib, schema.json, requirements.lock и manifest.json; возвращает манифест."""
     import joblib
 
     directory.mkdir(parents=True, exist_ok=True)
     joblib.dump(pipeline, directory / "pipeline.joblib")
     (directory / "schema.json").write_text(dumps(schema_document()), encoding="utf-8")
-    (directory / "requirements.lock").write_text(freeze_requirements(), encoding="utf-8")
+    (directory / "requirements.lock").write_text(
+        lock_text if lock_text is not None else freeze_requirements(), encoding="utf-8")
     files = [{"path": name, "sha256": _sha256(directory / name)}
              for name in ("pipeline.joblib", "requirements.lock", "schema.json")]
     manifest = {"contract_version": "hw3-temporal-v1", "model_id": model_id_of(files),
                 "family": family, "files": files}
     (directory / "manifest.json").write_text(dumps(manifest), encoding="utf-8")
     return manifest
+
+
+LOCKED_PACKAGES = ("scikit-learn", "numpy", "pandas", "scipy", "pyarrow", "joblib", "mlflow", "boto3")
+
+
+def checked_lock(text: str) -> str:
+    """requirements.lock из Git должен описывать именно то окружение, в котором идёт обучение."""
+    def norm(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    def pins(body: str) -> dict:
+        return {norm(line.split("==")[0]): line.split("==")[1].strip()
+                for line in body.splitlines() if "==" in line and not line.startswith("#")}
+
+    locked, actual = pins(text), pins(freeze_requirements())
+    for name in LOCKED_PACKAGES:
+        if locked.get(name) != actual.get(name):
+            raise RuntimeError(
+                f"hw3/requirements.lock не соответствует окружению: {name} "
+                f"в lock {locked.get(name)}, установлен {actual.get(name)}"
+            )
+    return text

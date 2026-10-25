@@ -5,7 +5,6 @@ Test, сырой журнал и старые результаты не испо
 """
 from __future__ import annotations
 
-import io
 import json
 import os
 import tempfile
@@ -16,51 +15,23 @@ import numpy as np
 from hw3.common import (
     BUCKET, SPLITS, RunContext, StageError, delete_prefix, put_bytes, read_parquet_prefix, s3_client,
 )
+from hw3.frames import examples_to_frames, parquet_bytes, predictions_table
 from hw3.modeling import (
-    FEATURES, SEED, SELECTION_RULE, build_pipeline, dumps, group_metrics, load_candidates,
+    SEED, SELECTION_RULE, build_pipeline, checked_lock, dumps, group_metrics, load_candidates,
     resolved_params, select_experiment, write_bundle,
 )
 from hw3.windows import build_windows
 
 CANDIDATES_PATH = os.getenv("HW3_CANDIDATES", "/opt/hw3/config/candidates.json")
+LOCK_PATH = os.getenv("HW3_REQUIREMENTS_LOCK", "/opt/hw3/requirements.lock")
 
 
 def _load_split(client, ctx: RunContext, split: str, empty_code: str):
-    """Примеры части, отсортированные по (as_of, customer_id): признаки float64 и метки."""
-    import pandas as pd
-
+    """Примеры части; пустая или отсутствующая часть — понятный отказ."""
     table = read_parquet_prefix(client, f"{ctx.prefix}examples/{split}/")
     if table is None or table.num_rows == 0:
         raise StageError(empty_code, f"часть {split} пуста или отсутствует")
-    frame = table.to_pandas().sort_values(["as_of", "customer_id"], kind="stable").reset_index(drop=True)
-    # decimal → float64 ровно один раз, после точного агрегирования.
-    features = pd.DataFrame(
-        {name: pd.Series([float(v) for v in frame[name]], dtype="float64") for name, _ in FEATURES}
-    )
-    return frame[["customer_id", "as_of", "split"]], features, frame["label"].astype("int64").to_numpy(), \
-        (frame["order_count"].to_numpy() == 1)
-
-
-def _predictions_table(experiment_id: str, keys, y, p, in_slice):
-    import pyarrow as pa
-
-    schema = pa.schema([
-        ("experiment_id", pa.string()), ("customer_id", pa.string()), ("as_of", pa.string()),
-        ("split", pa.string()), ("label", pa.int64()), ("probability", pa.float64()), ("in_slice", pa.bool_()),
-    ])
-    return pa.table({
-        "experiment_id": [experiment_id] * len(y), "customer_id": keys["customer_id"].tolist(),
-        "as_of": keys["as_of"].tolist(), "split": keys["split"].tolist(), "label": y.tolist(),
-        "probability": [float(v) for v in p], "in_slice": in_slice.tolist(),
-    }, schema=schema)
-
-
-def _parquet_bytes(table) -> bytes:
-    import pyarrow.parquet as pq
-
-    sink = io.BytesIO()
-    pq.write_table(table, sink)
-    return sink.getvalue()
+    return examples_to_frames(table)
 
 
 def run(ctx: RunContext) -> None:
@@ -100,7 +71,10 @@ def run(ctx: RunContext) -> None:
     # 3. Комплект выбранной модели.
     work = Path(tempfile.mkdtemp(prefix="hw3-train-select-"))
     bundle_dir = work / "bundle"
-    manifest = write_bundle(chosen["pipeline"], chosen["family"], bundle_dir)
+    if not Path(LOCK_PATH).is_file():
+        raise RuntimeError("нет hw3/requirements.lock: сгенерируйте его (команда в README) и закоммитьте")
+    lock_text = checked_lock(Path(LOCK_PATH).read_text(encoding="utf-8"))
+    manifest = write_bundle(chosen["pipeline"], chosen["family"], bundle_dir, lock_text)
 
     # 4. MLflow: parent на исполнение, child на кандидата (повтор возобновляет те же run ID).
     tracker = Tracker(ctx)
@@ -118,7 +92,7 @@ def run(ctx: RunContext) -> None:
         child_id = tracker.child(parent_id, item["experiment_id"], item["family"])
         record = {"experiment_id": item["experiment_id"], "role": "candidate", "split": "validation",
                   "group": "all", **item["metrics"]}
-        table = _predictions_table(item["experiment_id"], val_keys, y_val, item["probability"], val_slice)
+        table = predictions_table(item["experiment_id"], val_keys, y_val, item["probability"], val_slice)
         validation_records.append(record)
         prediction_tables.append(table)
         experiments.append({
@@ -137,7 +111,7 @@ def run(ctx: RunContext) -> None:
         folder = work / "child" / item["experiment_id"]
         folder.mkdir(parents=True)
         (folder / "config.json").write_text(dumps(item["config"]), encoding="utf-8")
-        (folder / "validation_predictions.parquet").write_bytes(_parquet_bytes(table))
+        (folder / "validation_predictions.parquet").write_bytes(parquet_bytes(table))
         (folder / "validation_metrics.json").write_text(
             dumps({"contract_version": "hw3-temporal-v1", "execution_id": ctx.execution_id, "records": [record]}),
             encoding="utf-8")
@@ -163,7 +137,7 @@ def run(ctx: RunContext) -> None:
         "validation_log_loss": chosen["validation_log_loss"], "p_train": p_train,
         "model_id": manifest["model_id"], "selection_rule": SELECTION_RULE,
     }
-    predictions_bytes = _parquet_bytes(pa.concat_tables(prediction_tables))
+    predictions_bytes = parquet_bytes(pa.concat_tables(prediction_tables))
 
     prefix = ctx.prefix + "selection/"
     delete_prefix(client, prefix)  # повтор стадии заменяет результат целиком

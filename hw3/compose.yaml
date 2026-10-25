@@ -35,6 +35,7 @@ x-airflow-mounts: &airflow-mounts
   - ./airflow/dags:/opt/airflow/dags:ro
   - ./src:/opt/hw3/src:ro
   - ./config:/opt/hw3/config:ro
+  - ./requirements.lock:/opt/hw3/requirements.lock:ro
   - ${HW3_INPUT_DIR:-./data}:/input:ro
   - airflow-logs:/opt/airflow/logs
 

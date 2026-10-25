@@ -18,6 +18,7 @@ def run(ctx: RunContext) -> None:
     # Повтор стадии заменяет результат: сначала убираем прежнее содержимое input/
     # и следы прошлых отказов этого исполнения, затем пишем заново.
     delete_prefix(client, ctx.prefix + "errors/")
+    client.delete_object(Bucket=BUCKET, Key=ctx.prefix + "result.json")  # повтор делает прежний ready недействительным
     delete_prefix(client, ctx.prefix + "input/")
     data_key = ctx.prefix + "input/input.csv.gz"
     client.upload_file(str(source), BUCKET, data_key)
