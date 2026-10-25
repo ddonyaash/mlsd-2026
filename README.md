@@ -53,3 +53,9 @@ docker compose up --build --wait
   `{"customer_id": ..., "order_count": 2, "total_amount": "13.000000", "average_order_amount": "6.50"}`.
 
 Повторный запуск DAG перезаписывает Parquet и удаляет устаревшие ключи Redis.
+## HW3: временная модель повторной покупки
+Условие: [HW3](hw3/HW3.md), технический контракт: [TECHNICAL](hw3/TECHNICAL.md).
+Каталог `hw3/` — продолжение проекта HW2 (Docker Compose): Spark строит временные примеры из полной истории
+Online Retail II, Airflow запускает DAG `online_retail_training`, SeaweedFS (S3) хранит результаты, MLflow связывает
+эксперименты и выбранный комплект модели. Описание решения, запуск, результаты и восстановление комплекта:
+[hw3/README.md](hw3/README.md). Условия и проверки HW1 и HW2 не изменены: `sh check.sh HW1`, `sh check.sh HW2`.
