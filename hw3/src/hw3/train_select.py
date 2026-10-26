@@ -82,7 +82,8 @@ def run(ctx: RunContext) -> None:
     windows = {w["split"]: w for w in build_windows(ctx.request)}
     run_params = {
         # версия данных и кода, календарь и окна: общие для parent и каждого child
-        "contract_version": ctx.request["contract_version"], "dataset_version": ctx.request["dataset_version"],
+        "contract_version": ctx.request["contract_version"], "execution_id": ctx.execution_id,
+        "dataset_version": ctx.request["dataset_version"],
         "input_sha256": ctx.request["input_sha256"], "submission_sha": ctx.request["submission_sha"],
         "history_days": ctx.request["history_days"], "horizon_days": ctx.request["horizon_days"],
         "observed_from": ctx.request["observed_from"], "observed_until": ctx.request["observed_until"],
@@ -90,6 +91,7 @@ def run(ctx: RunContext) -> None:
     }
     for split, w in windows.items():
         run_params[f"snapshot.{split}.as_of"] = w["as_of"]
+        run_params[f"{split}_as_of"] = w["as_of"]
         for part in ("history_start", "history_end", "future_start", "future_end"):
             run_params[f"window.{split}.{part}"] = fmt(w[part])
     run_params["snapshots"] = json.dumps(
@@ -117,10 +119,14 @@ def run(ctx: RunContext) -> None:
             params={**run_params, "experiment_id": item["experiment_id"], "family": item["family"],
                     "config": json.dumps(item["config"], sort_keys=True, separators=(",", ":")),
                     "resolved_params": json.dumps(item["resolved_params"], sort_keys=True, separators=(",", ":")),
-                    "train_as_of": windows["train"]["as_of"], "validation_as_of": windows["validation"]["as_of"]},
-            metrics={name: v for k, v in item["metrics"].items()
-                     if k in {"n", "n_positive", "log_loss", "roc_auc"} and v is not None
-                     for name in (f"validation.{k}", f"validation.candidate.all.{k}")},
+                    "preprocessing": json.dumps(item["config"]["preprocessing"], sort_keys=True, separators=(",", ":")),
+                    "estimator_params": json.dumps(item["config"]["estimator_params"], sort_keys=True, separators=(",", ":")),
+                    **{str(k): json.dumps(v) if isinstance(v, (dict, list)) else v
+                       for k, v in item["config"]["estimator_params"].items()}},
+            # Скаляры: только определённые log_loss и roc_auc; шаблон {split}.{role}.{group}.{metric}
+            # (как у test.selected.all.log_loss) и короткое имя validation.{metric}.
+            metrics={name: v for k, v in item["metrics"].items() if k in {"log_loss", "roc_auc"} and v is not None
+                     for name in (f"validation.candidate.all.{k}", f"validation.{k}")},
         )
         folder = work / "child" / item["experiment_id"]
         folder.mkdir(parents=True)
@@ -170,12 +176,6 @@ def run(ctx: RunContext) -> None:
     (parent_files / "validation_metrics.json").write_text(dumps(metrics_doc), encoding="utf-8")
     for path in sorted(parent_files.iterdir()):
         tracker.artifact(parent_id, path)
-    tracker.log(parent_id, metrics={
-        "validation.selected.log_loss": chosen["validation_log_loss"],
-        "validation.selected.all.log_loss": chosen["validation_log_loss"],
-        **({"validation.selected.all.roc_auc": chosen["metrics"]["roc_auc"]}
-           if chosen["metrics"]["roc_auc"] is not None else {}),
-    })
 
     rows = ", ".join(f"{r['experiment_id']}={r['validation_log_loss']:.6f}" for r in results)
     print(f"validation log loss: {rows}")

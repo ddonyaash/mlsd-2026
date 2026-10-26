@@ -139,14 +139,10 @@ def run(ctx: RunContext) -> None:
     parent_id = tracker.parent()
     scalars = {}
     for record in records:
-        for name in ("n", "n_positive", "log_loss", "roc_auc"):
+        for name in ("log_loss", "roc_auc"):  # неопределённая метрика (None) скаляром не отправляется
             if record[name] is not None:
                 scalars[f"test.{record['role']}.{record['group']}.{name}"] = record[name]
     tracker.log(parent_id, metrics=scalars)
-    child_id = selected["mlflow_run_id"]
-    tracker.client.update_run(child_id, status="RUNNING")   # логировать можно только в активный run
-    tracker.log(child_id, metrics=scalars)
-    tracker.finish(child_id)
     (work / "test_metrics.json").write_text(dumps(metrics_doc), encoding="utf-8")
     (work / "test_predictions.parquet").write_bytes(predictions_bytes)
     tracker.artifact(parent_id, work / "test_metrics.json")
