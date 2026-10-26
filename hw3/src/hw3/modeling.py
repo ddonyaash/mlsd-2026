@@ -141,13 +141,19 @@ def build_pipeline(candidate: dict):
         steps.append((step["name"], getattr(importlib.import_module(module), name)(**params)))
     family, params = candidate["family"], dict(candidate["estimator_params"])
     if family == "constant":
-        estimator = DummyClassifier(strategy="prior")
+        # random_state есть у DummyClassifier, значит, по контракту он равен 2026 и виден в resolved_params.
+        estimator = DummyClassifier(strategy="prior", random_state=SEED)
     elif family == "logistic":
         estimator = LogisticRegression(**{**params, "random_state": SEED})
     else:
         estimator = DecisionTreeClassifier(**{**params, "random_state": SEED})
     steps.append(("model", estimator))
-    return Pipeline(steps)
+    pipeline = Pipeline(steps)
+    # Для всех компонентов, поддерживающих random_state, он фактически равен 2026 (раздел 4 контракта).
+    for _, step in pipeline.steps:
+        if "random_state" in step.get_params(deep=False):
+            step.set_params(random_state=SEED)
+    return pipeline
 
 
 def _jsonable(value):

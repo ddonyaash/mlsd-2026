@@ -85,7 +85,7 @@ JAR-файлы S3A и все пакеты ставятся при сборке.
 
 | `experiment_id` | Модель и обработка | Зачем |
 |---|---|---|
-| `constant` | `DummyClassifier(strategy="prior")`, вероятность `p_train` = 0,3241 | обязательная база сравнения |
+| `constant` | `DummyClassifier(strategy="prior", random_state=2026)`, вероятность `p_train` = 0,3241 | обязательная база сравнения |
 | `logistic_scaled_c1` | `StandardScaler` → `LogisticRegression(C=1, max_iter=1000)` | линейная модель, признаки разного масштаба |
 | `logistic_log1p_scaled_c1` | `log1p` → `StandardScaler` → та же регрессия | число заказов и суммы скошены вправо |
 | `tree_d3_leaf50` | `DecisionTreeClassifier(max_depth=3, min_samples_leaf=50, criterion="gini", splitter="best", class_weight=None)` | умеренная сложность при ~2000 обучающих примерах; значения из допустимых в условии |

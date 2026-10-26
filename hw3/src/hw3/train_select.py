@@ -20,7 +20,7 @@ from hw3.modeling import (
     SEED, SELECTION_RULE, build_pipeline, checked_lock, dumps, group_metrics, load_candidates,
     resolved_params, select_experiment, write_bundle,
 )
-from hw3.windows import build_windows
+from hw3.windows import build_windows, fmt
 
 CANDIDATES_PATH = os.getenv("HW3_CANDIDATES", "/opt/hw3/config/candidates.json")
 LOCK_PATH = os.getenv("HW3_REQUIREMENTS_LOCK", "/opt/hw3/requirements.lock")
@@ -80,12 +80,19 @@ def run(ctx: RunContext) -> None:
     tracker = Tracker(ctx)
     parent_id = tracker.parent()
     windows = {w["split"]: w for w in build_windows(ctx.request)}
-    tracker.log(parent_id, params={
+    run_params = {
+        # версия данных и кода, календарь и окна: общие для parent и каждого child
+        "contract_version": ctx.request["contract_version"], "dataset_version": ctx.request["dataset_version"],
+        "input_sha256": ctx.request["input_sha256"], "submission_sha": ctx.request["submission_sha"],
         "history_days": ctx.request["history_days"], "horizon_days": ctx.request["horizon_days"],
         "observed_from": ctx.request["observed_from"], "observed_until": ctx.request["observed_until"],
-        **{f"snapshot.{s}.as_of": windows[s]["as_of"] for s in windows},
-        "selection_rule": SELECTION_RULE, "seed": SEED, "n_train": len(y_train), "n_validation": len(y_val),
-    })
+        "seed": SEED, "n_train": len(y_train), "n_validation": len(y_val),
+    }
+    for split, w in windows.items():
+        run_params[f"snapshot.{split}.as_of"] = w["as_of"]
+        for part in ("history_start", "history_end", "future_start", "future_end"):
+            run_params[f"window.{split}.{part}"] = fmt(w[part])
+    tracker.log(parent_id, params={**run_params, "selection_rule": SELECTION_RULE})
 
     experiments, validation_records, prediction_tables = [], [], []
     for item in results:
@@ -101,10 +108,10 @@ def run(ctx: RunContext) -> None:
         })
         tracker.log(
             child_id,
-            params={"experiment_id": item["experiment_id"], "family": item["family"],
+            params={**run_params, "experiment_id": item["experiment_id"], "family": item["family"],
                     "config": json.dumps(item["config"], sort_keys=True, separators=(",", ":")),
-                    "seed": SEED, "train_as_of": windows["train"]["as_of"],
-                    "validation_as_of": windows["validation"]["as_of"]},
+                    "resolved_params": json.dumps(item["resolved_params"], sort_keys=True, separators=(",", ":")),
+                    "train_as_of": windows["train"]["as_of"], "validation_as_of": windows["validation"]["as_of"]},
             metrics={f"validation.{k}": v for k, v in item["metrics"].items()
                      if k in {"n", "n_positive", "log_loss", "roc_auc"} and v is not None},
         )
