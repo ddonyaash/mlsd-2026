@@ -92,6 +92,12 @@ def run(ctx: RunContext) -> None:
         run_params[f"snapshot.{split}.as_of"] = w["as_of"]
         for part in ("history_start", "history_end", "future_start", "future_end"):
             run_params[f"window.{split}.{part}"] = fmt(w[part])
+    run_params["snapshots"] = json.dumps(
+        [{"as_of": w["as_of"], "split": split} for split, w in windows.items()], sort_keys=True, separators=(",", ":"))
+    run_params["windows"] = json.dumps(
+        {split: {part: (w[part] if part == "as_of" else fmt(w[part]))
+                 for part in ("as_of", "history_start", "history_end", "future_start", "future_end")}
+         for split, w in windows.items()}, sort_keys=True, separators=(",", ":"))
     tracker.log(parent_id, params={**run_params, "selection_rule": SELECTION_RULE})
 
     experiments, validation_records, prediction_tables = [], [], []
@@ -112,8 +118,9 @@ def run(ctx: RunContext) -> None:
                     "config": json.dumps(item["config"], sort_keys=True, separators=(",", ":")),
                     "resolved_params": json.dumps(item["resolved_params"], sort_keys=True, separators=(",", ":")),
                     "train_as_of": windows["train"]["as_of"], "validation_as_of": windows["validation"]["as_of"]},
-            metrics={f"validation.{k}": v for k, v in item["metrics"].items()
-                     if k in {"n", "n_positive", "log_loss", "roc_auc"} and v is not None},
+            metrics={name: v for k, v in item["metrics"].items()
+                     if k in {"n", "n_positive", "log_loss", "roc_auc"} and v is not None
+                     for name in (f"validation.{k}", f"validation.candidate.all.{k}")},
         )
         folder = work / "child" / item["experiment_id"]
         folder.mkdir(parents=True)
@@ -163,7 +170,12 @@ def run(ctx: RunContext) -> None:
     (parent_files / "validation_metrics.json").write_text(dumps(metrics_doc), encoding="utf-8")
     for path in sorted(parent_files.iterdir()):
         tracker.artifact(parent_id, path)
-    tracker.log(parent_id, metrics={"validation.selected.log_loss": chosen["validation_log_loss"]})
+    tracker.log(parent_id, metrics={
+        "validation.selected.log_loss": chosen["validation_log_loss"],
+        "validation.selected.all.log_loss": chosen["validation_log_loss"],
+        **({"validation.selected.all.roc_auc": chosen["metrics"]["roc_auc"]}
+           if chosen["metrics"]["roc_auc"] is not None else {}),
+    })
 
     rows = ", ".join(f"{r['experiment_id']}={r['validation_log_loss']:.6f}" for r in results)
     print(f"validation log loss: {rows}")

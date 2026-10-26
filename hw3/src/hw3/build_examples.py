@@ -68,7 +68,8 @@ def run(ctx: RunContext) -> None:
         for item in page.get("Contents", [])
     ]
     for key in keys:
-        if key.endswith("/"):
+        # ключи-«каталоги» и служебные маркеры Spark (_SUCCESS) результатом не являются
+        if key.endswith("/") or key.endswith("/_SUCCESS"):
             client.delete_object(Bucket=BUCKET, Key=key)
     for window in windows:
         part = f"{ctx.prefix}examples/{window['split']}/"
