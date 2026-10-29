@@ -102,13 +102,17 @@ def run(ctx: RunContext) -> None:
          for split, w in windows.items()}, sort_keys=True, separators=(",", ":"))
     tracker.log(parent_id, params={**run_params, "selection_rule": SELECTION_RULE})
 
-    experiments, validation_records, prediction_tables = [], [], []
+    common = {"contract_version": "hw3-temporal-v1", "execution_id": ctx.execution_id}
+    # Каноническая таблица validation-метрик: те же байты хранятся в S3, в parent и в каждом child.
+    validation_records = [
+        {"experiment_id": r["experiment_id"], "role": "candidate", "split": "validation", "group": "all", **r["metrics"]}
+        for r in results
+    ]
+    metrics_doc = {**common, "records": validation_records}
+    experiments, prediction_tables = [], []
     for item in results:
         child_id = tracker.child(parent_id, item["experiment_id"], item["family"])
-        record = {"experiment_id": item["experiment_id"], "role": "candidate", "split": "validation",
-                  "group": "all", **item["metrics"]}
         table = predictions_table(item["experiment_id"], val_keys, y_val, item["probability"], val_slice)
-        validation_records.append(record)
         prediction_tables.append(table)
         experiments.append({
             "experiment_id": item["experiment_id"], "family": item["family"], "config": item["config"],
@@ -132,9 +136,7 @@ def run(ctx: RunContext) -> None:
         folder.mkdir(parents=True)
         (folder / "config.json").write_text(dumps(item["config"]), encoding="utf-8")
         (folder / "validation_predictions.parquet").write_bytes(parquet_bytes(table))
-        (folder / "validation_metrics.json").write_text(
-            dumps({"contract_version": "hw3-temporal-v1", "execution_id": ctx.execution_id, "records": [record]}),
-            encoding="utf-8")
+        (folder / "validation_metrics.json").write_text(dumps(metrics_doc), encoding="utf-8")
         for name in ("config.json", "validation_predictions.parquet", "validation_metrics.json"):
             tracker.artifact(child_id, folder / name)
         if item["experiment_id"] == chosen["experiment_id"]:
@@ -144,11 +146,9 @@ def run(ctx: RunContext) -> None:
     # 5. Артефакты стадии: S3 и parent run.
     import pyarrow as pa
 
-    common = {"contract_version": "hw3-temporal-v1", "execution_id": ctx.execution_id}
     experiments_doc = {**common, "submission_sha": ctx.request["submission_sha"],
                        "dataset_version": ctx.request["dataset_version"],
                        "input_sha256": ctx.request["input_sha256"], "candidates": experiments}
-    metrics_doc = {**common, "records": validation_records}
     chosen_run = next(e["mlflow_run_id"] for e in experiments if e["experiment_id"] == chosen["experiment_id"])
     selected_doc = {
         **common, "submission_sha": ctx.request["submission_sha"], "dataset_version": ctx.request["dataset_version"],
