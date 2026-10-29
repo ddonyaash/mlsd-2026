@@ -126,7 +126,10 @@ def run(ctx: RunContext) -> None:
                     "preprocessing": json.dumps(item["config"]["preprocessing"], sort_keys=True, separators=(",", ":")),
                     "estimator_params": json.dumps(item["config"]["estimator_params"], sort_keys=True, separators=(",", ":")),
                     **{str(k): json.dumps(v) if isinstance(v, (dict, list)) else v
-                       for k, v in item["config"]["estimator_params"].items()}},
+                       for k, v in item["config"]["estimator_params"].items()},
+                    # все параметры каждого шага Pipeline (включая значения по умолчанию): шаг__параметр
+                    **{f"{step['name']}__{k}": json.dumps(v) if isinstance(v, (dict, list)) else v
+                       for step in item["resolved_params"]["pipeline"] for k, v in step["params"].items()}},
             # Скаляры: только определённые log_loss и roc_auc; шаблон {split}.{role}.{group}.{metric}
             # (как у test.selected.all.log_loss) и короткое имя validation.{metric}.
             metrics={name: v for k, v in item["metrics"].items() if k in {"log_loss", "roc_auc"} and v is not None

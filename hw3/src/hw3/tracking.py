@@ -69,11 +69,12 @@ class Tracker:
         from mlflow.entities import Metric, Param
 
         now = int(time.time() * 1000)
-        self.client.log_batch(
-            run_id,
-            metrics=[Metric(k, float(v), now, 0) for k, v in (metrics or {}).items()],
-            params=[Param(k, str(v)) for k, v in (params or {}).items()],
-        )
+        metric_list = [Metric(k, float(v), now, 0) for k, v in (metrics or {}).items()]
+        param_list = [Param(str(k), str(v)) for k, v in (params or {}).items()]
+        # MLflow принимает не более 100 параметров за один log_batch: отправляем порциями.
+        chunks = [param_list[i:i + 80] for i in range(0, len(param_list), 80)] or [[]]
+        for index, chunk in enumerate(chunks):
+            self.client.log_batch(run_id, metrics=metric_list if index == 0 else [], params=chunk)
 
     def artifact(self, run_id: str, path, artifact_path: str | None = None) -> None:
         self.client.log_artifact(run_id, str(path), artifact_path)
