@@ -103,7 +103,7 @@ def run(ctx: RunContext) -> None:
     tracker.log(parent_id, params={**run_params, "selection_rule": SELECTION_RULE})
 
     common = {"contract_version": "hw3-temporal-v1", "execution_id": ctx.execution_id}
-    # Каноническая таблица validation-метрик: те же байты хранятся в S3, в parent и в каждом child.
+    # Каноническая таблица validation-метрик (S3 и parent); в каждый child идёт запись его кандидата.
     validation_records = [
         {"experiment_id": r["experiment_id"], "role": "candidate", "split": "validation", "group": "all", **r["metrics"]}
         for r in results
@@ -139,7 +139,9 @@ def run(ctx: RunContext) -> None:
         folder.mkdir(parents=True)
         (folder / "config.json").write_text(dumps(item["config"]), encoding="utf-8")
         (folder / "validation_predictions.parquet").write_bytes(parquet_bytes(table))
-        (folder / "validation_metrics.json").write_text(dumps(metrics_doc), encoding="utf-8")
+        # В child — validation-метрики только своего кандидата (та же форма, что у канонического файла).
+        own = [r for r in validation_records if r["experiment_id"] == item["experiment_id"]]
+        (folder / "validation_metrics.json").write_text(dumps({**common, "records": own}), encoding="utf-8")
         for name in ("config.json", "validation_predictions.parquet", "validation_metrics.json"):
             tracker.artifact(child_id, folder / name)
         if item["experiment_id"] == chosen["experiment_id"]:
