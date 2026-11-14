@@ -64,3 +64,56 @@ HW4 выдаётся 9 ноября 2026. До 16 ноября в 18:00 МСК �
 базовая оценка равна нулю).
 
 [Технический контракт](TECHNICAL.md) · [Все домашние работы](../README.md)
+
+## Реализация
+
+### Архитектура
+
+- **Признаки** (`src/hw4/temporal.py`, pandas): восемь признаков на пару
+  `client_id`+`as_of`, окна 90/30 дней, половина чётная округление для
+  `average_order_amount_90d`/`return_rate_90d`.
+- **feature-build** (`offline/feature-build/run.py`) — одноразовый сервис,
+  читает `history.csv.gz`+`request.json` из `/input`, пишет
+  `offline/features/features.parquet` в бакет `hw4` SeaweedFS.
+- **feature-loader** (`offline/feature-loader/run.py`) — одноразовый сервис,
+  читает Parquet, пишет в Redis ключи `hw4:features:<client_id>:<as_of>`
+  (полный ISO-штамп из `request.json`, например
+  `hw4:features:A:2011-03-01T00:00:00`).
+- **Обучение** (`src/hw4/train.py`, DAG `airflow/dags/hw4_training.py`) —
+  запускается один раз из `airflow-init` (`airflow dags trigger
+  hw4_training`), выполняется, когда поднимется `airflow-scheduler`.
+  Целевая переменная — репейт-покупка в ближайшие 30 дней после снимка
+  (контракт не фиксирует метод обучения, только артефакты и наблюдаемое
+  поведение сервиса). Обе модели (`hw4-logistic`, `hw4-boosting`) логируют
+  `pipeline.joblib`, `schema.json`, `manifest.json` и регистрируются в MLflow
+  Model Registry. Финальная задача DAG заполняет `hw4.active_model` версией
+  `hw4-logistic`, если таблица ещё пуста.
+- **feature-service** (`service/feature-service/app.py`, 8081) — `GET
+  /features?client_id&as_of=YYYY-MM-DD`, читает Redis напрямую.
+- **model-service** (`service/model-service/app.py`, 8082) — загружает
+  `pipeline.joblib`+`schema.json` из MLflow Model Registry (кэш в памяти),
+  `POST /predict` по `model_name`+`model_version`+`features`.
+- **gateway** (`service/gateway/app.py`, 8080) — единственный публичный
+  вход; хранит активную версию в `hw4.active_model` (Postgres), склеивает
+  `feature-service`+`model-service`, реализует единый формат ошибок.
+
+### Переменные окружения
+
+| Переменная | Назначение | По умолчанию |
+|---|---|---|
+| `HW4_INPUT_DIR` | каталог с `history.csv.gz`/`request.json` на хосте | `./data` |
+| `S3_ACCESS_KEY`/`S3_SECRET_KEY` | ключи SeaweedFS (локальные, фиксированы) | `local-hw4`/`local-hw4-only` |
+| `PG_HOST`/`PG_DB`/`PG_USER`/`PG_PASSWORD` | подключение к Postgres | `postgres`/`airflow`/`airflow`/`airflow` |
+| `MLFLOW_TRACKING_URI` | адрес MLflow | `http://mlflow:5000` |
+
+### Известные упрощения
+
+- `feature-build`/обучение используют pandas/scikit-learn, а не
+  распределённый Spark (кластер `spark-master`/`spark-worker` присутствует
+  структурно, как требует контракт, но не нагружается этой частью пайплайна).
+- Целевая переменная для обучения — осознанный выбор (контракт её не
+  фиксирует); `check.py` не проверяет качество модели, только форму ответов
+  сервиса.
+- `requirements.lock` — предварительная фиксация версий из
+  `versions.json`; перед финальной сдачей перегенерируйте его из собранных
+  образов (`pip freeze` в каждом сервисе), как в HW3.

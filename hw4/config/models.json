@@ -1,0 +1,18 @@
+{
+  "horizon_days": 30,
+  "history_days": 90,
+  "models": [
+    {
+      "name": "hw4-logistic",
+      "kind": "logistic_regression",
+      "pipeline": "StandardScaler + LogisticRegression(C=1.0, random_state=2026)"
+    },
+    {
+      "name": "hw4-boosting",
+      "kind": "gradient_boosting",
+      "pipeline": "StandardScaler + GradientBoostingClassifier(random_state=2026)"
+    }
+  ],
+  "label": "клиент совершил покупку в [as_of, as_of+horizon_days)",
+  "default_active": "hw4-logistic"
+}

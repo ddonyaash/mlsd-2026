@@ -1,0 +1,8 @@
+FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3
+COPY offline/feature-loader/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY src /opt/hw4/src
+ENV PYTHONPATH=/opt/hw4/src
+WORKDIR /app
+COPY offline/feature-loader/run.py /app/run.py
+CMD ["python", "/app/run.py"]

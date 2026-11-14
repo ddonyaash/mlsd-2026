@@ -1,0 +1,315 @@
+name: hw4
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+  AIRFLOW__CORE__PARALLELISM: "2"
+  AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: "60"
+  AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+  AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "10"
+  AIRFLOW__WEBSERVER__WORKERS: "1"
+  AIRFLOW__WEBSERVER__SECRET_KEY: hw4-local-secret
+  AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+  SCARF_ANALYTICS: "false"
+  DO_NOT_TRACK: "1"
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  HW4_INPUT_ROOT: /input
+  PYTHONPATH: /opt/hw4/src
+  PG_HOST: postgres
+  PG_DB: airflow
+  PG_USER: airflow
+  PG_PASSWORD: airflow
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+
+x-airflow-mounts: &airflow-mounts
+  # DAG-и и src/hw4 копируются в образ при сборке (Dockerfile), а не
+  # монтируются: валидатор контракта (checks/validate.py) запрещает
+  # runtime-монтирования в /opt. Монтируем только вход.
+  - ${HW4_INPUT_DIR:-./data}:/input:ro
+
+x-app-env: &app-env
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_ACCESS_KEY: local-hw4
+  S3_SECRET_KEY: local-hw4-only
+  AWS_ACCESS_KEY_ID: local-hw4
+  AWS_SECRET_ACCESS_KEY: local-hw4-only
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_EC2_METADATA_DISABLED: "true"
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  PG_HOST: postgres
+  PG_DB: airflow
+  PG_USER: airflow
+  PG_PASSWORD: airflow
+  REDIS_HOST: redis
+  S3_BUCKET: hw4
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d
+    command: server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=128 -volume.max=20
+    environment:
+      AWS_ACCESS_KEY_ID: local-hw4
+      AWS_SECRET_ACCESS_KEY: local-hw4-only
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      # 127.0.0.1, а не localhost: busybox wget берёт первый адрес из резолва,
+      # а S3-порт SeaweedFS слушает только IPv4 (тот же фикс, что в HW3).
+      test: ["CMD-SHELL", "wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  mlflow:
+    build: ./mlflow
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "2"
+      - --backend-store-uri
+      - sqlite:////mlflow-data/mlflow.db
+      - --artifacts-destination
+      - s3://hw4/mlflow-artifacts
+      - --serve-artifacts
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: local-hw4
+      AWS_SECRET_ACCESS_KEY: local-hw4-only
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - mlflow-data:/mlflow-data
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  airflow-init:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        (airflow users create --username hw4 --password local-hw4-only \
+          --firstname Local --lastname Admin --role Admin --email hw4@example.com || true)
+
+  airflow-webserver:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    command: webserver
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  airflow-scheduler:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    command: scheduler
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-mounts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-worker:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:8974/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  spark-master:
+    build: ./spark
+    command:
+      - spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8080"
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/json/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  spark-worker:
+    build: ./spark
+    command:
+      - spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "2"
+      - --memory
+      - 2g
+      - --work-dir
+      - /opt/spark-work
+      - spark://spark-master:7077
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request as u; d=json.load(u.urlopen('http://spark-master:8080/json/', timeout=3)); raise SystemExit(0 if any(w['state']=='ALIVE' for w in d['workers']) else 1)"
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  feature-build:
+    build:
+      context: .
+      dockerfile: offline/feature-build/Dockerfile
+    environment:
+      <<: *app-env
+    volumes:
+      - ${HW4_INPUT_DIR:-./data}:/input:ro
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+
+  feature-loader:
+    build:
+      context: .
+      dockerfile: offline/feature-loader/Dockerfile
+    environment:
+      <<: *app-env
+    depends_on:
+      feature-build:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: "no"
+
+  feature-service:
+    build:
+      context: .
+      dockerfile: service/feature-service/Dockerfile
+    environment:
+      <<: *app-env
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  model-service:
+    build:
+      context: .
+      dockerfile: service/model-service/Dockerfile
+    environment:
+      <<: *app-env
+    depends_on:
+      mlflow:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: .
+      dockerfile: service/gateway/Dockerfile
+    environment:
+      <<: *app-env
+      FEATURE_SERVICE_URL: http://feature-service:8081
+      MODEL_SERVICE_URL: http://model-service:8082
+    ports:
+      - "8080:8080"
+    depends_on:
+      feature-build:
+        condition: service_completed_successfully
+      feature-loader:
+        condition: service_completed_successfully
+      feature-service:
+        condition: service_started
+      model-service:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  seaweedfs-data:
+  mlflow-data:
+  redis-data:

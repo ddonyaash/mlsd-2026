@@ -1,0 +1,16 @@
+# SQLAlchemy/alembic НЕ пиним здесь: apache-airflow==2.10.5 сам требует
+# SQLAlchemy<2.0 (ядро ещё не портировано на 2.0), а mlflow-клиент работает
+# через REST к tracking-серверу (MLFLOW_TRACKING_URI), не поднимая свою
+# SqlAlchemyStore — значит версия SQLAlchemy, которую диктует сам Airflow,
+# ему подходит. Жёсткий пин sqlalchemy==2.0.x нужен только внутри
+# mlflow/requirements.txt (сам MLflow-сервер).
+pandas==2.1.4
+numpy==1.26.4
+scipy==1.14.1
+scikit-learn==1.5.2
+pyarrow==19.0.0
+joblib==1.4.2
+mlflow==2.22.0
+# Версию не фиксируем: constraints-3.12.txt airflow пинит psycopg2-binary
+# на свою версию (2.9.10), конфликтующую с жёстким ==2.9.9.
+psycopg2-binary
