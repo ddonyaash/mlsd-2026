@@ -1,18 +1,38 @@
-"""model-service, 8082: применение модели (pipeline.joblib) из MLflow Model Registry."""
+"""model-service, 8082: применение модели (pipeline.joblib) из MLflow Model Registry.
+
+POST /predict {"model_name","model_version","features"} -> {"probability"}
+POST /load    {"model_name","model_version"}            -> {"loaded": true}  (прогрев/проверка при активации)
+
+Ошибки: нет модели/версии -> 404 model_not_found; MLflow недоступен ->
+503 model_unavailable (без многоминутных ретраев клиента MLflow).
+"""
 from __future__ import annotations
 
-import json
 import os
-import sys
-import threading
+
+# До импорта mlflow: без ретраев с бэкоффом и с коротким таймаутом, иначе при
+# остановленном MLflow запрос висит минутами вместо быстрого 503.
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "5")
+
+import json  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
 
 sys.path.insert(0, "/opt/hw4/src")
 
+import joblib  # noqa: E402
 import mlflow  # noqa: E402
+from mlflow.artifacts import download_artifacts  # noqa: E402
+from mlflow.exceptions import MlflowException  # noqa: E402
+from mlflow.tracking import MlflowClient  # noqa: E402
 
 from hw4.httpd import ApiError, serve  # noqa: E402
 
 mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000"))
+
+NOT_FOUND_CODES = {"RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"}
 
 _LOCK = threading.Lock()
 _CACHE: dict[tuple[str, str], tuple] = {}
@@ -20,16 +40,29 @@ _CACHE: dict[tuple[str, str], tuple] = {}
 
 def _load(model_name: str, model_version: str):
     key = (model_name, model_version)
+    cached = _CACHE.get(key)
+    if cached is not None:
+        return cached
     with _LOCK:
-        if key in _CACHE:
-            return _CACHE[key]
-        import joblib
-        from mlflow.artifacts import download_artifacts
-
+        cached = _CACHE.get(key)
+        if cached is not None:
+            return cached
+        client = MlflowClient()
         try:
-            local_dir = download_artifacts(artifact_uri=f"models:/{model_name}/{model_version}")
+            client.get_model_version(model_name, model_version)
+        except MlflowException as error:
+            if error.error_code in NOT_FOUND_CODES:
+                raise ApiError(404, "model_not_found", f"{model_name} v{model_version} нет в MLflow") from error
+            raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
+        except Exception as error:  # noqa: BLE001 - сетевые ошибки клиента
+            raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
+        try:
+            local_dir = download_artifacts(
+                artifact_uri=f"models:/{model_name}/{model_version}",
+                dst_path=tempfile.mkdtemp(prefix="hw4-model-"),
+            )
         except Exception as error:  # noqa: BLE001
-            raise ApiError(404, "model_not_found", f"{model_name} v{model_version}: {error}") from error
+            raise ApiError(503, "model_unavailable", f"не удалось скачать артефакты: {error}") from error
         pipeline_path = os.path.join(local_dir, "pipeline.joblib")
         schema_path = os.path.join(local_dir, "schema.json")
         if not os.path.isfile(pipeline_path) or not os.path.isfile(schema_path):
@@ -42,20 +75,30 @@ def _load(model_name: str, model_version: str):
         return entry
 
 
-def predict(_query, body):
+def _model_ref(body) -> tuple[str, str]:
     if not isinstance(body, dict):
         raise ApiError(400, "invalid_request", "тело должно быть JSON-объектом")
     model_name = body.get("model_name")
     model_version = body.get("model_version")
+    if not isinstance(model_name, str) or not model_name:
+        raise ApiError(400, "invalid_request", "нужен model_name")
+    if isinstance(model_version, bool) or not isinstance(model_version, (str, int)) or str(model_version) == "":
+        raise ApiError(400, "invalid_request", "нужен model_version")
+    return model_name, str(model_version)
+
+
+def load(_query, body):
+    model_name, model_version = _model_ref(body)
+    _load(model_name, model_version)
+    return 200, {"model_name": model_name, "model_version": model_version, "loaded": True}
+
+
+def predict(_query, body):
+    model_name, model_version = _model_ref(body)
     features = body.get("features")
-    if (
-        not isinstance(model_name, str)
-        or not model_name
-        or not isinstance(model_version, (str, int))
-        or not isinstance(features, dict)
-    ):
-        raise ApiError(400, "invalid_request", "нужны model_name, model_version, features")
-    pipeline, schema_features = _load(model_name, str(model_version))
+    if not isinstance(features, dict):
+        raise ApiError(400, "invalid_request", "нужен объект features")
+    pipeline, schema_features = _load(model_name, model_version)
     if set(schema_features) != set(features):
         raise ApiError(409, "incompatible_model", "признаки запроса не совпадают со schema.json модели")
     try:
@@ -67,4 +110,4 @@ def predict(_query, body):
 
 
 if __name__ == "__main__":
-    serve({("POST", "/predict"): predict}, 8082)
+    serve({("POST", "/predict"): predict, ("POST", "/load"): load}, 8082)

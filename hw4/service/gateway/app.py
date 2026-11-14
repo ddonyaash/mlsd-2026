@@ -1,29 +1,40 @@
 """gateway, 8080: единственный публичный вход. /health, /predict, /predict/batch,
-/model, /admin/activate — контракт TECHNICAL.md, раздел 8."""
+/model, /admin/activate — контракт TECHNICAL.md, разделы 8–9.
+
+Отказы зависимостей переводятся в объявленные ошибки:
+Redis/feature-service -> 503 features_unavailable,
+MLflow/model-service -> 503 model_unavailable,
+Postgres (состояние активной версии) -> 503 not_ready.
+"""
 from __future__ import annotations
 
 import json
 import os
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import date
 
 sys.path.insert(0, "/opt/hw4/src")
 
-import urllib.error  # noqa: E402
-import urllib.request  # noqa: E402
+import psycopg2  # noqa: E402
+import redis  # noqa: E402
 
 from hw4.common import pg_connect, redis_client  # noqa: E402
-from hw4.httpd import ApiError, serve  # noqa: E402
+from hw4.httpd import ApiError, error_body, serve  # noqa: E402
 
 FEATURE_SERVICE = os.getenv("FEATURE_SERVICE_URL", "http://feature-service:8081")
 MODEL_SERVICE = os.getenv("MODEL_SERVICE_URL", "http://model-service:8082")
 ALLOWED_MODELS = {"hw4-logistic", "hw4-boosting"}
+FEATURE_TIMEOUT = 5
+MODEL_TIMEOUT = 20
 
 STORE = redis_client()
 
 
-def _http(method: str, url: str, payload: object | None = None, timeout: int = 10):
+def _http(method: str, url: str, payload: object | None = None, timeout: float = 5):
     request = urllib.request.Request(url, method=method)
     if payload is not None:
         request.data = json.dumps(payload).encode("utf-8")
@@ -37,12 +48,21 @@ def _http(method: str, url: str, payload: object | None = None, timeout: int = 1
             return error.code, json.loads(raw)
         except ValueError:
             return error.code, None
-    except (OSError, urllib.error.URLError):
+    except (OSError, ValueError):  # URLError, таймауты, обрыв соединения, битый JSON
         return None, None
 
 
+def _error_code(body) -> str | None:
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        return body["error"].get("code")
+    return None
+
+
 def _active_model() -> dict | None:
-    conn = pg_connect()
+    try:
+        conn = pg_connect()
+    except psycopg2.Error as error:
+        raise ApiError(503, "not_ready", f"Postgres недоступен: {error}") from error
     try:
         with conn, conn.cursor() as cur:
             cur.execute(
@@ -50,6 +70,8 @@ def _active_model() -> dict | None:
                 "FROM hw4.active_model ORDER BY id DESC LIMIT 1"
             )
             row = cur.fetchone()
+    except psycopg2.Error as error:
+        raise ApiError(503, "not_ready", f"состояние активной версии недоступно: {error}") from error
     finally:
         conn.close()
     if row is None:
@@ -57,8 +79,15 @@ def _active_model() -> dict | None:
     return {"model_name": row[0], "model_version": row[1], "activation_id": row[2], "state_id": row[3]}
 
 
+def _require_active() -> dict:
+    active = _active_model()
+    if active is None:
+        raise ApiError(503, "not_ready", "активная версия ещё не выбрана")
+    return active
+
+
 def _valid_date(value: object) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) != 10:
         return False
     try:
         date.fromisoformat(value)
@@ -68,28 +97,27 @@ def _valid_date(value: object) -> bool:
 
 
 def _client_exists(client_id: str) -> bool:
-    cursor = 0
     pattern = f"hw4:features:{client_id}:*"
-    while True:
-        cursor, keys = STORE.scan(cursor=cursor, match=pattern, count=200)
-        if keys:
+    try:
+        for _ in STORE.scan_iter(match=pattern, count=500):
             return True
-        if cursor == 0:
-            return False
+        return False
+    except redis.exceptions.RedisError as error:
+        raise ApiError(503, "features_unavailable", f"Redis недоступен: {error}") from error
 
 
 def health(_query, _body):
-    active = _active_model()
+    try:
+        active = _active_model()
+    except ApiError:
+        active = None
     if active is None:
         return 503, {"status": "not_ready"}
     return 200, {"status": "ok", "model_name": active["model_name"], "model_version": active["model_version"]}
 
 
 def model_info(_query, _body):
-    active = _active_model()
-    if active is None:
-        raise ApiError(503, "not_ready", "активная версия ещё не выбрана")
-    return 200, active
+    return 200, _require_active()
 
 
 def admin_activate(_query, body):
@@ -100,28 +128,63 @@ def admin_activate(_query, body):
     activation_id = body.get("activation_id")
     if (
         not isinstance(model_name, str)
-        or model_name not in ALLOWED_MODELS
+        or not model_name
+        or isinstance(model_version, bool)
         or not isinstance(model_version, (str, int))
-        or not model_version
+        or str(model_version) == ""
         or not isinstance(activation_id, str)
         or not activation_id
     ):
         raise ApiError(400, "invalid_request", "нужны model_name, model_version, activation_id")
     model_version = str(model_version)
-    conn = pg_connect()
+
+    try:
+        conn = pg_connect()
+    except psycopg2.Error as error:
+        raise ApiError(503, "not_ready", f"Postgres недоступен: {error}") from error
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("SELECT state_id FROM hw4.active_model WHERE activation_id = %s", (activation_id,))
+            cur.execute(
+                "SELECT model_name, model_version, state_id FROM hw4.active_model WHERE activation_id = %s",
+                (activation_id,),
+            )
             existing = cur.fetchone()
-            if existing is not None:
-                state_id = existing[0]
-            else:
-                state_id = str(uuid.uuid4())
-                cur.execute(
-                    "INSERT INTO hw4.active_model (model_name, model_version, activation_id, state_id) "
-                    "VALUES (%s, %s, %s, %s)",
-                    (model_name, model_version, activation_id, state_id),
-                )
+        if existing is not None:
+            # Идемпотентность: повтор activation_id -> тот же state_id, без нового изменения.
+            return 200, {
+                "model_name": existing[0],
+                "model_version": existing[1],
+                "activation_id": activation_id,
+                "state_id": existing[2],
+            }
+
+        if model_name not in ALLOWED_MODELS:
+            raise ApiError(404, "model_not_found", f"модели {model_name} нет в MLflow")
+        # Активируем только версию, которую model-service реально может загрузить.
+        status, load_body = _http(
+            "POST",
+            f"{MODEL_SERVICE}/load",
+            {"model_name": model_name, "model_version": model_version},
+            timeout=MODEL_TIMEOUT,
+        )
+        if status is None:
+            raise ApiError(503, "model_unavailable", "model-service недоступен")
+        if status == 404:
+            raise ApiError(404, "model_not_found", f"{model_name} v{model_version} нет в MLflow")
+        if status != 200:
+            raise ApiError(503, "model_unavailable", f"model-service: {_error_code(load_body) or status}")
+
+        state_id = str(uuid.uuid4())
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO hw4.active_model (model_name, model_version, activation_id, state_id) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (activation_id) DO NOTHING",
+                (model_name, model_version, activation_id, state_id),
+            )
+            cur.execute("SELECT state_id FROM hw4.active_model WHERE activation_id = %s", (activation_id,))
+            state_id = cur.fetchone()[0]
+    except psycopg2.Error as error:
+        raise ApiError(503, "not_ready", f"состояние активной версии недоступно: {error}") from error
     finally:
         conn.close()
     return 200, {
@@ -132,38 +195,39 @@ def admin_activate(_query, body):
     }
 
 
-def _predict_one(client_id: object, as_of: object) -> dict:
+def _predict_one(client_id: object, as_of: object, active: dict | None = None) -> dict:
     if not isinstance(client_id, str) or not client_id or not _valid_date(as_of):
         raise ApiError(400, "invalid_request", "нужны client_id (строка) и as_of (YYYY-MM-DD)")
     if not _client_exists(client_id):
         raise ApiError(404, "client_not_found", f"клиент {client_id} не найден в истории")
 
-    status, body = _http("GET", f"{FEATURE_SERVICE}/features?client_id={client_id}&as_of={as_of}")
+    query = urllib.parse.urlencode({"client_id": client_id, "as_of": as_of})
+    status, body = _http("GET", f"{FEATURE_SERVICE}/features?{query}", timeout=FEATURE_TIMEOUT)
     if status is None:
         raise ApiError(503, "features_unavailable", "feature-service недоступен")
     if status == 404:
         raise ApiError(404, "feature_not_found", f"нет признаков на {as_of}")
-    if status != 200 or not isinstance(body, dict):
-        raise ApiError(503, "features_unavailable", "feature-service вернул неожиданный ответ")
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("features"), dict):
+        raise ApiError(503, "features_unavailable", f"feature-service: {_error_code(body) or status}")
     features = body["features"]
 
-    active = _active_model()
     if active is None:
-        raise ApiError(503, "not_ready", "активная версия ещё не выбрана")
+        active = _require_active()
 
     status, model_body = _http(
         "POST",
         f"{MODEL_SERVICE}/predict",
         {"model_name": active["model_name"], "model_version": active["model_version"], "features": features},
+        timeout=MODEL_TIMEOUT,
     )
     if status is None:
         raise ApiError(503, "model_unavailable", "model-service недоступен")
     if status == 404:
-        raise ApiError(404, "model_not_found", "модель не найдена в MLflow")
+        raise ApiError(404, "model_not_found", "модель или версия не найдена в MLflow")
     if status == 409:
         raise ApiError(409, "incompatible_model", "схема модели не совпадает с признаками")
-    if status != 200 or not isinstance(model_body, dict):
-        raise ApiError(503, "model_unavailable", "model-service вернул неожиданный ответ")
+    if status != 200 or not isinstance(model_body, dict) or "probability" not in model_body:
+        raise ApiError(503, "model_unavailable", f"model-service: {_error_code(model_body) or status}")
 
     return {
         "client_id": client_id,
@@ -184,12 +248,24 @@ def predict(_query, body):
 def predict_batch(_query, body):
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
         raise ApiError(400, "invalid_request", "нужен список items")
+    # Одна активная версия на весь пакет, даже если активация сменится посреди.
+    active = _require_active()
     results = []
     for item in body["items"]:
-        if not isinstance(item, dict):
-            raise ApiError(400, "invalid_request", "каждый item должен быть объектом")
-        results.append(_predict_one(item.get("client_id"), item.get("as_of")))
-    return 200, {"results": results}
+        client_id = item.get("client_id") if isinstance(item, dict) else None
+        as_of = item.get("as_of") if isinstance(item, dict) else None
+        try:
+            results.append(_predict_one(client_id, as_of, active))
+        except ApiError as error:
+            # Ошибка элемента не роняет пакет: длина и порядок совпадают с запросом.
+            entry = {"client_id": client_id, "as_of": as_of, "status": error.status}
+            entry.update(error_body(error.code, error.message))
+            results.append(entry)
+    return 200, {
+        "model_name": active["model_name"],
+        "model_version": active["model_version"],
+        "results": results,
+    }
 
 
 if __name__ == "__main__":

@@ -111,4 +111,8 @@ def redis_client():
         host=os.getenv("REDIS_HOST", "redis"),
         port=int(os.getenv("REDIS_PORT", "6379")),
         decode_responses=True,
+        # Короткие таймауты: при остановленном Redis сервис должен быстро
+        # ответить 503 features_unavailable, а не висеть.
+        socket_connect_timeout=2,
+        socket_timeout=2,
     )
