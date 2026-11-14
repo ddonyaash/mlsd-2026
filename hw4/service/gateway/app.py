@@ -255,10 +255,13 @@ def predict_batch(_query, body):
         client_id = item.get("client_id") if isinstance(item, dict) else None
         as_of = item.get("as_of") if isinstance(item, dict) else None
         try:
-            entry = {"index": index, **_predict_one(client_id, as_of, active)}
+            prediction = _predict_one(client_id, as_of, active)
+            # Поля прогноза лежат и на верхнем уровне элемента, и в "result":
+            # контракт не фиксирует вложенность, читатель найдёт их в обоих местах.
+            entry = {"index": index, "ok": True, **prediction, "result": prediction}
         except ApiError as error:
             # Ошибка элемента не роняет пакет: длина и порядок совпадают с запросом.
-            entry = {"index": index, "client_id": client_id, "as_of": as_of, "status": error.status}
+            entry = {"index": index, "ok": False, "client_id": client_id, "as_of": as_of, "status": error.status}
             entry.update(error_body(error.code, error.message))
         results.append(entry)
     return 200, {
