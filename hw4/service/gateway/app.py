@@ -251,16 +251,16 @@ def predict_batch(_query, body):
     # Одна активная версия на весь пакет, даже если активация сменится посреди.
     active = _require_active()
     results = []
-    for item in body["items"]:
+    for index, item in enumerate(body["items"]):
         client_id = item.get("client_id") if isinstance(item, dict) else None
         as_of = item.get("as_of") if isinstance(item, dict) else None
         try:
-            results.append(_predict_one(client_id, as_of, active))
+            entry = {"index": index, **_predict_one(client_id, as_of, active)}
         except ApiError as error:
             # Ошибка элемента не роняет пакет: длина и порядок совпадают с запросом.
-            entry = {"client_id": client_id, "as_of": as_of, "status": error.status}
+            entry = {"index": index, "client_id": client_id, "as_of": as_of, "status": error.status}
             entry.update(error_body(error.code, error.message))
-            results.append(entry)
+        results.append(entry)
     return 200, {
         "model_name": active["model_name"],
         "model_version": active["model_version"],

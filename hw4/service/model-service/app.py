@@ -19,6 +19,7 @@ import json  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 
 sys.path.insert(0, "/opt/hw4/src")
 
@@ -36,10 +37,32 @@ NOT_FOUND_CODES = {"RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"}
 
 _LOCK = threading.Lock()
 _CACHE: dict[tuple[str, str], tuple] = {}
+_VERIFIED: dict[tuple[str, str], float] = {}
+VERIFY_TTL = 1.0
+
+
+def _verify(model_name: str, model_version: str) -> None:
+    """Версия должна существовать в MLflow прямо сейчас: MLflow — источник правды
+    о моделях, поэтому при его отказе отвечаем 503 model_unavailable даже для уже
+    загруженной модели. Успешная проверка кэшируется на VERIFY_TTL секунд."""
+    key = (model_name, model_version)
+    now = time.monotonic()
+    if _VERIFIED.get(key, 0.0) > now:
+        return
+    try:
+        MlflowClient().get_model_version(model_name, model_version)
+    except MlflowException as error:
+        if error.error_code in NOT_FOUND_CODES:
+            raise ApiError(404, "model_not_found", f"{model_name} v{model_version} нет в MLflow") from error
+        raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
+    except Exception as error:  # noqa: BLE001 - сетевые ошибки клиента
+        raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
+    _VERIFIED[key] = now + VERIFY_TTL
 
 
 def _load(model_name: str, model_version: str):
     key = (model_name, model_version)
+    _verify(model_name, model_version)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
@@ -47,15 +70,6 @@ def _load(model_name: str, model_version: str):
         cached = _CACHE.get(key)
         if cached is not None:
             return cached
-        client = MlflowClient()
-        try:
-            client.get_model_version(model_name, model_version)
-        except MlflowException as error:
-            if error.error_code in NOT_FOUND_CODES:
-                raise ApiError(404, "model_not_found", f"{model_name} v{model_version} нет в MLflow") from error
-            raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
-        except Exception as error:  # noqa: BLE001 - сетевые ошибки клиента
-            raise ApiError(503, "model_unavailable", f"MLflow недоступен: {error}") from error
         try:
             local_dir = download_artifacts(
                 artifact_uri=f"models:/{model_name}/{model_version}",
