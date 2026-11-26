@@ -1,0 +1,5 @@
+pandas==2.1.4
+numpy==1.26.4
+pyarrow==19.0.0
+boto3==1.36.3
+redis==5.2.1

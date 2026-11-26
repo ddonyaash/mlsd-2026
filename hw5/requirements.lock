@@ -1,0 +1,23 @@
+# HW5: зафиксированные версии (hw5/versions.json + требования сервисов).
+# Образы: python:3.12-slim-bookworm, apache/airflow:2.10.5-python3.12,
+# postgres:16.6-bookworm, redis:7.4.2-alpine, chrislusf/seaweedfs:4.48 — по digest в compose.yaml.
+#
+# gateway, stream-worker, monitor, feature-service
+redis==5.2.1
+psycopg2-binary==2.9.9
+# model-service, mlflow (сервер), регистрация моделей в airflow-init
+mlflow==2.22.0
+scikit-learn==1.5.2
+numpy==1.26.4
+scipy==1.14.1
+joblib==1.4.2
+pandas==2.1.4
+sqlalchemy==2.0.55
+alembic==1.20.1
+# офлайн-путь: feature-build, feature-loader
+pyarrow==19.0.0
+boto3==1.36.3
+# инфраструктура HW4
+apache-airflow==2.10.5
+pyspark==3.5.4
+# psycopg2-binary в образе airflow берётся из constraints-3.12.txt Airflow 2.10.5 (2.9.10)
