@@ -237,12 +237,11 @@ def labels_and_quality(cur, clock: dict) -> tuple[dict, dict]:
     for name, versions in groups.items():
         for version, (labels, probs) in versions.items():
             two_classes = 0 < sum(labels) < len(labels)
-            # Как оракул курса (data/expected.json, сценарий drift): log loss определён
-            # на любом непустом наборе, ROC-AUC — только на двухклассовом; статус ok —
-            # только для двухклассового набора.
+            # TECHNICAL.md §11 (и серверная проверка Y1): пустой или одноклассовый
+            # набор зрелых — status not_assessed, обе метрики null, не ноль.
             quality.setdefault(name, {})[version] = {
                 "n": len(labels),
-                "log_loss": log_loss(labels, probs),
+                "log_loss": log_loss(labels, probs) if two_classes else None,
                 "roc_auc": roc_auc(labels, probs) if two_classes else None,
                 "status": "ok" if two_classes else "not_assessed",
             }
