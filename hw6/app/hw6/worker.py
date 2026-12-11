@@ -13,6 +13,7 @@ import logging
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any
 
@@ -282,16 +283,69 @@ def handle_request(client: redis.Redis, rid: str, fields: dict[str, Any]) -> Non
         try:
             if fixed is not None:
                 PAUSE.hit("after_choice_write", "forecast", fixed)
-            _try_complete(client, request_id)
-        finally:
+        except BaseException:
             with _inflight_lock:
                 _inflight.discard(request_id)
+            raise
+        submit(request_id, claimed=True)
         return
-    try_complete(client, request_id)
+    submit(request_id)
 
 
 _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
+# Model calls never run on the stream reader: a slow or blocked component must not
+# delay other records (§14 "другие записи обрабатываются").
+EXECUTOR = ThreadPoolExecutor(max_workers=int(c.env("HW6_CALL_WORKERS", "32")), thread_name_prefix="call")
+FAILED_AT: dict[tuple[str, str], float] = {}
+_client_holder: dict[str, redis.Redis] = {}
+
+
+def completion_client() -> redis.Redis:
+    if "c" not in _client_holder:
+        _client_holder["c"] = redis.Redis(host=c.REDIS_HOST, port=c.REDIS_PORT, decode_responses=True,
+                                          socket_timeout=30, socket_connect_timeout=5)
+    return _client_holder["c"]
+
+
+PER_VERSION = int(c.env("HW6_CALLS_PER_VERSION", "2"))
+_running: dict[tuple[str, str] | None, int] = {}
+
+
+def task_version(request_id: str) -> tuple[str, str] | None:
+    row = s.connect().execute("SELECT model_name, model_version FROM tasks WHERE request_id=?",
+                              (request_id,)).fetchone()
+    return (row[0], row[1]) if row is not None and row[0] is not None else None
+
+
+def submit(request_id: str, claimed: bool = False) -> bool:
+    """Queue a completion attempt. A version that failed recently gets at most
+    PER_VERSION concurrent calls, so a blocked component cannot occupy the pool
+    (the retry loop re-offers the rest); healthy versions are not limited."""
+    version = task_version(request_id)
+    with _inflight_lock:
+        if not claimed and request_id in _inflight:
+            return False
+        failing = version is not None and time.monotonic() - FAILED_AT.get(version, -1e9) < 10
+        if failing and _running.get(version, 0) >= PER_VERSION:
+            if claimed:
+                _inflight.discard(request_id)
+            return False
+        _inflight.add(request_id)
+        _running[version] = _running.get(version, 0) + 1
+
+    def run() -> None:
+        try:
+            _try_complete(completion_client(), request_id)
+        except Exception as error:  # noqa: BLE001
+            log.exception("completion of %s failed: %s", request_id, error)
+        finally:
+            with _inflight_lock:
+                _inflight.discard(request_id)
+                _running[version] = max(0, _running.get(version, 1) - 1)
+
+    EXECUTOR.submit(run)
+    return True
 
 
 def assign_version(request_id: str) -> None:
@@ -305,18 +359,6 @@ def assign_version(request_id: str) -> None:
         vector = build_vector(version, json.loads(task["history"]), date.fromisoformat(task["as_of"]))
         conn.execute("UPDATE tasks SET model_name=?, model_version=?, vector=? WHERE request_id=?",
                      (version[0], version[1], json.dumps(vector) if vector is not None else None, request_id))
-
-
-def try_complete(client: redis.Redis, request_id: str) -> bool:
-    with _inflight_lock:
-        if request_id in _inflight:
-            return False
-        _inflight.add(request_id)
-    try:
-        return _try_complete(client, request_id)
-    finally:
-        with _inflight_lock:
-            _inflight.discard(request_id)
 
 
 def _try_complete(client: redis.Redis, request_id: str) -> bool:
@@ -344,9 +386,12 @@ def _try_complete(client: redis.Redis, request_id: str) -> bool:
         except (d.ModelUnavailable, d.Incompatible) as error:
             log.info("model call failed for %s (%s/%s): %s", request_id, *version, error)
             value = None
+            FAILED_AT[version] = time.monotonic()
         if value is not None and (not math.isfinite(value) or value < 0):
             value = None
     ok = value is not None
+    if ok:
+        FAILED_AT.pop(version, None)
     with s.tx() as wconn:
         model = s.get_model(wconn)
         active = version_of(model)
@@ -467,8 +512,6 @@ def handle_requests(client: redis.Redis, entries) -> None:
 
 
 def retry_loop() -> None:
-    client = redis.Redis(host=c.REDIS_HOST, port=c.REDIS_PORT, decode_responses=True,
-                         socket_timeout=30, socket_connect_timeout=5)
     while True:
         time.sleep(1.0)
         try:
@@ -478,14 +521,16 @@ def retry_loop() -> None:
                 "LEFT JOIN forecasts f ON f.request_id = t.request_id WHERE f.request_id IS NULL "
                 "ORDER BY t.created_at"
             ).fetchall()
-            failed_versions: set[tuple[str, str]] = set()
+            probes: set[tuple[str, str]] = set()
+            now = time.monotonic()
             for row in rows:
                 key = (row[1], row[2])
-                if row[1] is not None and key in failed_versions:
-                    continue
-                ok = try_complete(client, row[0])
-                if not ok and row[1] is not None:
-                    failed_versions.add(key)
+                if row[1] is not None and now - FAILED_AT.get(key, -1e9) < 10:
+                    # version recently failed: one probe per cycle, the rest wait for it
+                    if key in probes:
+                        continue
+                    probes.add(key)
+                submit(row[0])
         except Exception as error:  # noqa: BLE001
             log.exception("retry loop: %s", error)
 
