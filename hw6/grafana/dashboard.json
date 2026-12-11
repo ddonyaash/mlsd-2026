@@ -1,0 +1,223 @@
+{
+  "uid": "hw6-forecast",
+  "title": "HW6 — прогноз спроса (hw6-forecast-v1)",
+  "tags": [
+    "hw6",
+    "hw6-forecast-v1"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "editable": false,
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Спрос по срезам (средний сохранённый прогноз)",
+      "description": "hw6_forecast_value: _sum/_count по срезу и версии; гистограмма le = 0, 1000, 10000, 50000, +Inf.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "sum by (slice) (hw6_forecast_value_sum) / clamp_min(sum by (slice) (hw6_forecast_value_count), 1)",
+          "legendFormat": "{{slice}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Прогнозы по версиям и гистограмма значений",
+      "description": "hw6_forecasts_total по (model_name, version) и распределение по bucket'ам.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "sum by (model_name, version) (hw6_forecasts_total)",
+          "legendFormat": "{{model_name}}/{{version}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "sum by (le) (hw6_forecast_value_bucket)",
+          "legendFormat": "le={{le}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "MAE по версиям (накопительно, зрелые метки)",
+      "description": "hw6_quality_mae{model_name,version}; при not_assessed ряда нет. Порог quality_threshold — 4000.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "hw6_quality_mae",
+          "legendFormat": "{{model_name}}/{{version}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "vector(4000)",
+          "legendFormat": "quality_threshold"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Сдвиг входов (half-L1)",
+      "description": "hw6_drift_statistic; порог 0.20. Ряда нет при statistic = null.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "hw6_drift_statistic",
+          "legendFormat": "half_l1"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "vector(0.2)",
+          "legendFormat": "threshold"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Здоровье потока",
+      "description": "hw6_pending{stream} — неподтверждённые записи; hw6_events_total{kind} — исходы событий.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "hw6_pending",
+          "legendFormat": "{{stream}} pending"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "sum by (kind) (hw6_events_total)",
+          "legendFormat": "events {{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Открытые алерты",
+      "description": "hw6_alerts_open{kind}: drift, input_quality, event_conflict, stream_lag, quality.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "hw6-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "hw6-prometheus"
+          },
+          "expr": "hw6_alerts_open",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  }
+}

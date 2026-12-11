@@ -1,0 +1,16 @@
+{
+  "transport": {
+    "events_stream": "hw6:events",
+    "requests_stream": "hw6:requests",
+    "consumer_group": "hw6-workers",
+    "payload_field": "payload"
+  },
+  "handler_services": ["stream-worker"],
+  "model_addressing": {"host": "model-host", "base_port": 8100},
+  "mlflow": {"host": "mlflow", "port": 5000},
+  "prometheus": {"host": "prometheus", "port": 9090},
+  "grafana": {"host": "grafana", "port": 3000},
+  "train_entrypoint": "python -m hw6.train",
+  "gateway": {"host": "gateway", "port": 8080},
+  "ready_signal": "consumer_group_exists"
+}

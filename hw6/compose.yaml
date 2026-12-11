@@ -1,0 +1,169 @@
+# HW6 — контракт hw6-forecast-v1. Запуск из hw6/:
+#   sh data/tools/stage_input.sh /tmp/hw6-stage
+#   export HW6_INPUT_DIR=/tmp/hw6-stage/input HW6_VALIDATION_DIR=/tmp/hw6-stage/validation
+#   docker compose up -d --build          # без --wait: /health = 503 до активации версии
+name: hw6
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/app.Dockerfile
+  restart: unless-stopped
+  environment: &app-env
+    HW6_INPUT_DIR: /input
+    HW6_MODELS_DIR: /models
+    HW6_MODEL_OUT: /models
+    HW6_STATE_DB: /state/hw6.db
+    HW6_REDIS_HOST: redis
+    HW6_MLFLOW_URL: http://mlflow:5000
+    HW6_WORKER_URL: http://stream-worker:8091
+    HW6_TRAINER_URL: http://trainer:8095
+    HW6_MODEL_HOST_URL: http://model-host:8099
+
+services:
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--save", ""]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.22.0@sha256:191fb7f5390f92ee7f95b3a08a77ce9eb4c01dd2721107ec2460e5ba37a0a97c
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
+              "--backend-store-uri", "sqlite:////mlflow/mlflow.db",
+              "--serve-artifacts", "--artifacts-destination", "/mlflow/artifacts"]
+    volumes:
+      - mlflow-data:/mlflow
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  model-host:
+    <<: *app
+    command: ["python", "-m", "hw6.modelhost"]
+    environment:
+      <<: *app-env
+      HW6_COMPONENT_HOST: model-host
+      HW6_BASE_PORT: "8100"
+    volumes:
+      - ./models:/models:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  stream-worker:
+    <<: *app
+    command: ["python", "-m", "hw6.worker"]
+    volumes:
+      - ${HW6_INPUT_DIR}:/input:ro
+      - ./models:/models
+      - state:/state
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  trainer:
+    <<: *app
+    command: ["python", "-m", "hw6.trainer"]
+    volumes:
+      - ${HW6_INPUT_DIR}:/input:ro
+      - ./models:/models
+      - state:/state
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  monitor:
+    <<: *app
+    command: ["python", "-m", "hw6.monitor"]
+    volumes:
+      - ${HW6_INPUT_DIR}:/input:ro
+      - state:/state
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    <<: *app
+    command: ["python", "-m", "hw6.gateway"]
+    environment:
+      <<: *app-env
+      HW6_VALIDATION_DIR: /validation
+    ports:
+      - "8080:8080"
+    volumes:
+      - ${HW6_INPUT_DIR}:/input:ro
+      - ${HW6_VALIDATION_DIR}:/validation:ro
+      - ./models:/models:ro
+      - state:/state
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/livez', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.4.2@sha256:3b1d5be5c3eef4f027665ddaa3b1a7de8a58d96a0a6de5dd45629afd267ecaf0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.3@sha256:6128afd8174f01e39a78341cb457588f723bbb9c3b25c4d43c4b775881767069
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboard.json:/etc/grafana/dashboards/hw6.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  mlflow-data:
+  state:
+  prometheus-data:
+  grafana-data:
