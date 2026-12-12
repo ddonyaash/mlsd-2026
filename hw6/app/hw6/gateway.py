@@ -193,9 +193,12 @@ def forecast_batch(request):
             else:
                 status = "conflict"
             results.append({"request_id": item["request_id"], "status": status})
+    # The version of a batch is bound to this POST only (batch_key is unique per call),
+    # even if a client reuses a batch_id label.
+    batch_key = "k-" + uuid.uuid4().hex
     pipe = d.rds().pipeline(transaction=True)
     for item in items:
-        pipe.xadd(c.REQUESTS_STREAM, {"payload": json.dumps(item), "batch_id": batch_id})
+        pipe.xadd(c.REQUESTS_STREAM, {"payload": json.dumps(item), "batch_id": batch_id, "batch_key": batch_key})
     pipe.execute()
     return Response(202, {"batch_id": batch_id, "results": results})
 

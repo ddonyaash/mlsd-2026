@@ -159,37 +159,72 @@ def apply_event(conn, rid: str, raw: Any, closed_until: date, delta: dict[str, i
     return "accepted"
 
 
+ATTEMPTS = 3
+
+
 def process_events(client: redis.Redis, entries: list[tuple[str, dict[str, Any]]]) -> None:
     if not entries:
         return
     single = PAUSE.armed is not None and PAUSE.armed["point"] in ("after_receive", "after_state_write") \
         and PAUSE.armed["kind"] == "event"
-    chunks = [[e] for e in entries] if single else [entries]
-    for chunk in chunks:
-        if single:
-            rid, fields = chunk[0]
-            raw = parse_payload(fields)
-            event_id = raw.get("event_id") if isinstance(raw, dict) and isinstance(raw.get("event_id"), str) else None
-            PAUSE.hit("after_receive", "event", {"id": rid, "event_id": event_id, "request_id": None})
-        applied = []
-        with s.tx() as conn:
-            _, closed_until = s.get_time(conn)
-            delta = {k: 0 for k in s.COUNTERS}
-            since = [0, 0]
-            for rid, fields in chunk:
-                if s.journal_has(conn, c.EVENTS_STREAM, rid):
-                    continue
-                outcome = apply_event(conn, rid, parse_payload(fields), closed_until, delta, since)
-                s.journal_add(conn, c.EVENTS_STREAM, rid, outcome)
-                applied.append(rid)
-            s.add_counters(conn, delta)
-            s.add_since(conn, since[0], since[1])
-        if single and applied:
-            rid, fields = chunk[0]
-            raw = parse_payload(fields)
-            event_id = raw.get("event_id") if isinstance(raw, dict) and isinstance(raw.get("event_id"), str) else None
-            PAUSE.hit("after_state_write", "event", {"id": rid, "event_id": event_id, "request_id": None})
-        client.xack(c.EVENTS_STREAM, c.GROUP, *[rid for rid, _ in chunk])
+    if single:
+        for entry in entries:
+            event_chunk(client, [entry], single=True)
+        return
+    try:
+        event_chunk(client, entries, single=False)
+    except Exception as error:  # noqa: BLE001
+        # one bad record must not strand the whole read: fall back to record-by-record
+        log.warning("event chunk of %d failed (%s); retrying one by one", len(entries), error)
+        for entry in entries:
+            event_one_robust(client, entry)
+
+
+def event_one_robust(client: redis.Redis, entry: tuple[str, dict[str, Any]]) -> None:
+    for attempt in range(ATTEMPTS):
+        try:
+            event_chunk(client, [entry], single=False)
+            return
+        except Exception as error:  # noqa: BLE001
+            log.warning("event %s attempt %d failed: %s", entry[0], attempt + 1, error)
+            time.sleep(0.2 * (attempt + 1))
+    rid, fields = entry
+    raw = parse_payload(fields)
+    event_id = raw.get("event_id") if isinstance(raw, dict) and isinstance(raw.get("event_id"), str) else None
+    with s.tx() as conn:  # cannot be applied (e.g. value out of storage range): terminal invalid_event
+        if not s.journal_has(conn, c.EVENTS_STREAM, rid):
+            s.add_rejection(conn, rid, "event", "invalid_event", event_id, None, None)
+            s.journal_add(conn, c.EVENTS_STREAM, rid, "invalid_event")
+            s.add_counters(conn, {"received_total": 1, "invalid_events": 1})
+            s.add_since(conn, 1, 1)
+    client.xack(c.EVENTS_STREAM, c.GROUP, rid)
+
+
+def event_chunk(client: redis.Redis, chunk: list[tuple[str, dict[str, Any]]], single: bool) -> None:
+    if single:
+        rid, fields = chunk[0]
+        raw = parse_payload(fields)
+        event_id = raw.get("event_id") if isinstance(raw, dict) and isinstance(raw.get("event_id"), str) else None
+        PAUSE.hit("after_receive", "event", {"id": rid, "event_id": event_id, "request_id": None})
+    applied = []
+    with s.tx() as conn:
+        _, closed_until = s.get_time(conn)
+        delta = {k: 0 for k in s.COUNTERS}
+        since = [0, 0]
+        for rid, fields in chunk:
+            if s.journal_has(conn, c.EVENTS_STREAM, rid):
+                continue
+            outcome = apply_event(conn, rid, parse_payload(fields), closed_until, delta, since)
+            s.journal_add(conn, c.EVENTS_STREAM, rid, outcome)
+            applied.append(rid)
+        s.add_counters(conn, delta)
+        s.add_since(conn, since[0], since[1])
+    if single and applied:
+        rid, fields = chunk[0]
+        raw = parse_payload(fields)
+        event_id = raw.get("event_id") if isinstance(raw, dict) and isinstance(raw.get("event_id"), str) else None
+        PAUSE.hit("after_state_write", "event", {"id": rid, "event_id": event_id, "request_id": None})
+    client.xack(c.EVENTS_STREAM, c.GROUP, *[rid for rid, _ in chunk])
 
 
 # ------------------------------------------------------------ requests ----
@@ -221,7 +256,7 @@ def build_vector(version: tuple[str, str], history: list[float], as_of: date) ->
 
 def handle_request(client: redis.Redis, rid: str, fields: dict[str, Any]) -> None:
     raw = parse_payload(fields)
-    batch_id = (fields or {}).get("batch_id")
+    batch_id = (fields or {}).get("batch_key") or (fields or {}).get("batch_id")
     request_id = raw.get("request_id") if isinstance(raw, dict) and isinstance(raw.get("request_id"), str) else None
     PAUSE.hit("after_receive", "forecast", {"id": rid, "event_id": None, "request_id": request_id})
     names, _, _ = c.slices()
@@ -296,7 +331,7 @@ _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
 # Model calls never run on the stream reader: a slow or blocked component must not
 # delay other records (§14 "другие записи обрабатываются").
-EXECUTOR = ThreadPoolExecutor(max_workers=int(c.env("HW6_CALL_WORKERS", "32")), thread_name_prefix="call")
+EXECUTOR = ThreadPoolExecutor(max_workers=int(c.env("HW6_CALL_WORKERS", "16")), thread_name_prefix="call")
 FAILED_AT: dict[tuple[str, str], float] = {}
 _client_holder: dict[str, redis.Redis] = {}
 
@@ -420,6 +455,7 @@ def _try_complete(client: redis.Redis, request_id: str) -> bool:
                 )
                 s.add_counters(wconn, {"forecasts_written": 1})
             s.journal_add(wconn, c.REQUESTS_STREAM, task["rid"], "completed")
+            s.set_model(wconn, model)
         else:
             counted = wconn.execute("SELECT failure_counted FROM tasks WHERE request_id=?",
                                     (request_id,)).fetchone()[0]
@@ -428,7 +464,7 @@ def _try_complete(client: redis.Redis, request_id: str) -> bool:
                 if active == version:
                     model["failure_streak"] = int(model.get("failure_streak") or 0) + 1
                     maybe_auto_rollback(model)
-        s.set_model(wconn, model)
+                s.set_model(wconn, model)
     if ok:
         PAUSE.hit("after_result_write_before_ack", "forecast",
                   {"id": task["rid"], "event_id": None, "request_id": request_id})
@@ -501,14 +537,35 @@ def read_loop(stream: str, handle) -> None:
                 continue
             log.exception("stream %s: %s", stream, error)
             time.sleep(1)
+            backlog, cursor, claim_from = True, "0", "0-0"  # re-read what this consumer holds
         except Exception as error:  # noqa: BLE001
             log.exception("stream %s: %s", stream, error)
             time.sleep(1)
+            backlog, cursor, claim_from = True, "0", "0-0"
 
 
 def handle_requests(client: redis.Redis, entries) -> None:
     for rid, fields in entries:
-        handle_request(client, rid, fields)
+        for attempt in range(ATTEMPTS):
+            try:
+                handle_request(client, rid, fields)
+                break
+            except Exception as error:  # noqa: BLE001 - never strand the rest of the read
+                log.warning("request %s attempt %d failed: %s", rid, attempt + 1, error)
+                time.sleep(0.2 * (attempt + 1))
+        else:
+            raw = parse_payload(fields)
+            request_id = raw.get("request_id") if isinstance(raw, dict) and isinstance(
+                raw.get("request_id"), str) else None
+            with s.tx() as conn:
+                task = conn.execute("SELECT rid FROM tasks WHERE request_id=?", (request_id,)).fetchone()
+                if task is not None and task[0] == rid:
+                    continue  # choice is fixed: the retry loop completes it
+                if not s.journal_has(conn, c.REQUESTS_STREAM, rid):
+                    s.add_counters(conn, {"requests_invalid": 1})
+                    s.add_rejection(conn, rid, "request", "invalid_request", None, request_id, None)
+                    s.journal_add(conn, c.REQUESTS_STREAM, rid, "invalid_request")
+            client.xack(c.REQUESTS_STREAM, c.GROUP, rid)
 
 
 def retry_loop() -> None:
