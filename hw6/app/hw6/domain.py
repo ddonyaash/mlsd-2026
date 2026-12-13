@@ -67,21 +67,41 @@ def groups_exist() -> bool:
     return True
 
 
-def pending_info(stream: str) -> tuple[int, float]:
+def undelivered(stream: str) -> int:
+    """Records already in the stream but not yet read by the group (XINFO GROUPS lag)."""
     client = rds()
+    try:
+        groups = client.xinfo_groups(stream)
+    except redis.ResponseError:
+        return 0
+    group = next((g for g in groups if g.get("name") == c.GROUP), None)
+    if group is None:
+        return 0
+    lag = group.get("lag")
+    if isinstance(lag, int):
+        return lag
+    last = group.get("last-delivered-id") or "0-0"
+    return len(client.xrange(stream, min="(" + last if last != "0-0" else "-", max="+", count=10000))
+
+
+def pending_info(stream: str) -> tuple[int, float]:
+    """Pending = delivered-but-unacknowledged + not-yet-delivered records, so that
+    "pending = 0" never reports a boundary while records still wait in the stream."""
+    client = rds()
+    waiting = undelivered(stream)
     try:
         summary = client.xpending(stream, c.GROUP)
     except redis.ResponseError:
-        return 0, 0.0
+        return waiting, 0.0
     count = int(summary.get("pending") or 0)
     if not count:
-        return 0, 0.0
+        return waiting, 0.0
     try:
         entries = client.xpending_range(stream, c.GROUP, min="-", max="+", count=min(count, 1000))
     except redis.ResponseError:
-        return count, 0.0
+        return count + waiting, 0.0
     idle = max((int(e.get("time_since_delivered") or 0) for e in entries), default=0)
-    return count, idle / 1000.0
+    return count + waiting, idle / 1000.0
 
 
 def stream_health() -> dict[str, Any]:

@@ -94,15 +94,19 @@ def admin_time(request):
 
 # ------------------------------------------------------------- stream -----
 def stream_status(_request):
-    health_info = d.stream_health()
+    # Order matters: boundary first, then counters (same-transaction journal + counters
+    # guarantee the counters include every record up to the boundary), then pending.
+    last_event_id = d.boundary(c.EVENTS_STREAM)
+    last_request_id = d.boundary(c.REQUESTS_STREAM)
     with s.read() as conn:
         now, closed_until = s.get_time(conn)
         counters = s.get_counters(conn)
+    health_info = d.stream_health()
     out = {"now": now.isoformat(), "closed_until": closed_until.isoformat(),
            "events_pending": health_info["events_pending"], "requests_pending": health_info["requests_pending"]}
     out.update(counters)
-    out["last_event_id"] = d.boundary(c.EVENTS_STREAM)
-    out["last_request_id"] = d.boundary(c.REQUESTS_STREAM)
+    out["last_event_id"] = last_event_id
+    out["last_request_id"] = last_request_id
     return out
 
 
